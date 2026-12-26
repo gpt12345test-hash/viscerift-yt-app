@@ -13,12 +13,17 @@
 
 ต้องมี Python 3.10+ และ (แนะนำ) ffmpeg สำหรับตรวจขนาดคลิป
 
+เปิด PowerShell (หรือ Terminal บน Mac/Linux) แล้วรัน:
+
 ```bash
 cd facebook
-pip install requests
+python -m pip install -r requirements.txt
 cp .env.example .env
 cp queue.example.csv queue.csv
 ```
+
+`requirements.txt` ติดตั้ง `requests` และบน Windows จะติดตั้ง `tzdata` ให้ด้วย (Windows ไม่มีข้อมูลเขตเวลา `Asia/Bangkok` ในตัว)
+ถ้าใช้ Command Prompt (cmd) ให้พิมพ์ `copy` แทน `cp`
 
 ## 2. สร้างแอป Meta และรับ Page token (ครั้งเดียว ~15 นาที)
 
@@ -36,7 +41,11 @@ cp queue.example.csv queue.csv
 python fb_poster.py token --user-token "วางโทเค็นตรงนี้" --save
 ```
 
-> แอปที่อยู่ใน **Development mode** ใช้กับเพจที่คุณเป็นแอดมินได้ทันที ไม่ต้องส่ง App Review เพราะใช้เองคนเดียว
+6. ก่อนโพสต์จริง เปลี่ยนแอปเป็น **Live** (ปุ่ม App Mode หรือ Publish ใน App Dashboard)
+
+> โพสต์ที่สร้างตอนแอปอยู่ใน **Development mode** จะ[เห็นได้เฉพาะคนที่มีบทบาทในแอป](https://developers.facebook.com/docs/development/build-and-test/app-modes) ผู้ติดตามจะไม่เห็น
+> หลังโพสต์แรก ให้เปิดเพจแบบไม่ล็อกอิน (หน้าต่างไม่ระบุตัวตน) เพื่อเช็กว่าคนทั่วไปเห็นจริง
+> ถ้า Meta ขอ App Review ตอนเปลี่ยนเป็น Live ให้ทำตามขั้นตอนที่หน้านั้นแจ้ง
 > **ห้าม** commit ไฟล์ `.env` (มี `.gitignore` กันไว้แล้ว)
 
 ## 3. ใส่คอนเทนต์ลงคิว
@@ -66,6 +75,8 @@ python fb_poster.py run --dry-run  # ซ้อมโดยไม่อัปโ�
 python fb_poster.py run            # อัปโหลดและตั้งเวลาจริง
 ```
 
+`add` และ `run --dry-run` ใช้ได้เลยโดยยังไม่ต้องมีโทเค็น
+
 ถ้าแอปทำคลิปบันทึกไฟล์ไว้ที่อื่น ไม่ต้องย้ายไฟล์ ให้ชี้ไปที่โฟลเดอร์นั้นได้เลย
 (ห้ามย้ายหรือลบไฟล์จนกว่าจะรัน `run` เสร็จ):
 
@@ -84,6 +95,19 @@ python fb_poster.py add --folder "E:\Work\MyReels"
 
 ตรวจผลได้ที่ **Meta Business Suite → Planner** (โพสต์ที่ตั้งเวลาจะขึ้นที่นั่น แก้/ลบได้)
 
+### ถ้าขึ้น `?` ไม่แน่ใจว่าขึ้นแล้วหรือยัง
+
+เกิดเมื่อส่งโพสต์ไปแล้วแต่เน็ตหลุดหรือ Facebook ไม่ตอบ สคริปต์จะ**ไม่ส่งซ้ำเอง** เพราะอาจได้โพสต์ซ้ำสองอัน
+ให้ดูบนเพจหรือใน Planner แล้วบอกผล (เลขแถวดูจากข้อความที่ขึ้น):
+
+```bash
+python fb_poster.py resolve --row 5 --posted      # เห็นโพสต์แล้ว ไม่ต้องส่งอีก
+python fb_poster.py resolve --row 5 --not-posted  # ไม่มีโพสต์ ให้ส่งใหม่ตอน run ครั้งถัดไป
+```
+
+สคริปต์จำโพสต์จาก `type`, `file` และ `caption` ในคิว ถ้าแก้แคปชันของแถวที่โพสต์ไปแล้ว จะนับเป็นโพสต์ใหม่
+ถ้าแค่จะแก้คำผิด ให้แก้ใน Business Suite และอย่าลบ `posted.json`
+
 ## แก้ปัญหาที่พบบ่อย
 
 | ข้อความ | วิธีแก้ |
@@ -91,7 +115,18 @@ python fb_poster.py add --folder "E:\Work\MyReels"
 | `(#200) ... permission` | สร้างโทเค็นใหม่และติ๊กครบ 3 สิทธิ์ แล้วรัน `token --save` อีกครั้ง |
 | `Error validating access token` | รหัสผ่านถูกเปลี่ยน/ถอนสิทธิ์ → ทำขั้นตอนที่ 2 ข้อ 3–5 ใหม่ |
 | `scheduled_publish_time` | ต้องห่างจากตอนนี้ 15 นาทีถึง 29 วัน |
+| `ไม่พบเขตเวลา` | รัน `python -m pip install -r requirements.txt` อีกครั้ง |
+| `queue.csv ไม่ใช่ UTF-8` | ใน Excel เลือก Save As → *CSV UTF-8 (Comma delimited)* |
+| ภาษาไทยเพี้ยนเมื่อบันทึกผลด้วย `>` ใน PowerShell | รัน `[Console]::OutputEncoding = [Text.Encoding]::UTF8` ก่อน |
 | Reel ขึ้นว่าประมวลผลนาน | ปกติ Facebook ใช้เวลาไม่กี่นาที ดูสถานะใน Business Suite |
+
+## รันเทสต์ (สำหรับคนแก้โค้ด)
+
+```bash
+python -m unittest discover -s tests
+```
+
+เทสต์จำลอง Graph API ทั้งหมด ไม่มีการส่งอะไรไป Facebook
 
 ## สำคัญ: ใช้กับคอนเทนต์ของคุณเองเท่านั้น
 

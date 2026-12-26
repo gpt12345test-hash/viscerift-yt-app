@@ -166,7 +166,7 @@ class AddTest(unittest.TestCase):
             self.cli("run")
             self.cli("run")
         post.assert_called_once()
-        _, path, caption, when = post.call_args.args
+        _, path, caption, when, _ = post.call_args.args
         self.assertTrue(path.samefile(clip))
         self.assertEqual(caption, "ตอนที่ 1")
         self.assertIn((when.hour, when.minute), {(12, 0), (19, 30)})
