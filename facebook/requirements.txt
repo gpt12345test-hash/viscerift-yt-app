@@ -1,0 +1,3 @@
+requests>=2.31
+# Windows ไม่มีฐานข้อมูลเขตเวลาในตัว ต้องใช้แพ็กเกจนี้
+tzdata; sys_platform == "win32"
