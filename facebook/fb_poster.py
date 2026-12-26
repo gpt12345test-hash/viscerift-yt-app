@@ -9,6 +9,8 @@ Commands:
   python fb_poster.py token --user-token <short-lived user token> [--save]
   python fb_poster.py check          # test the token and preview the queue
   python fb_poster.py run [--dry-run]
+  python fb_poster.py resolve --row N (--posted | --not-posted)
+                                     # settle a post whose result is unknown
 
 See README.md in this folder for setup.
 """
@@ -20,6 +22,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,9 +30,12 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from typing import Callable
+from urllib.parse import quote, quote_plus
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 HERE = Path(__file__).resolve().parent
 GRAPH = "https://graph.facebook.com"
@@ -43,8 +49,51 @@ REEL_EXT = {".mp4", ".mov"}
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 
 
+# States stored in posted.json. A record without a status is a finished post.
+UNKNOWN = "unknown"
+
+
 class FbError(RuntimeError):
-    pass
+    """The request failed and nothing was published."""
+
+
+class UnknownResultError(FbError):
+    """The request may have reached Facebook, so sending it again could double-post."""
+
+
+# --------------------------------------------------------------------------- output
+
+_secrets: set[str] = set()
+
+
+def add_secret(*values: str) -> None:
+    _secrets.update(v for v in values if v)
+
+
+def redact(text: object) -> str:
+    """Remove tokens and the app secret from text that will be shown."""
+    out = str(text)
+    for secret in sorted(_secrets, key=len, reverse=True):
+        for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
+            out = out.replace(form, "***")
+    out = re.sub(r"((?:access_token|fb_exchange_token|client_secret)=)[^&\s'\")]+", r"\1***", out)
+    # Page and user tokens start with EAA; Facebook quotes them in some errors.
+    return re.sub(r"\bEAA[A-Za-z0-9]{20,}", "***", out)
+
+
+def setup_output() -> None:
+    """Print Thai and symbols safely, also when Windows output is redirected.
+
+    Redirected output uses the ANSI code page there (cp874 or cp1252), which
+    has no ✓ or emoji. An encoding chosen through PYTHONIOENCODING is kept.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not hasattr(stream, "reconfigure"):
+            continue
+        if os.environ.get("PYTHONIOENCODING"):
+            stream.reconfigure(errors="replace")
+        else:
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 # --------------------------------------------------------------------------- config
@@ -53,7 +102,7 @@ def load_env(path: Path) -> None:
     """Read KEY=VALUE lines from .env without overriding real env vars."""
     if not path.exists():
         return
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -77,6 +126,13 @@ class Config:
         token = os.environ.get("FB_PAGE_TOKEN", "").strip()
         if need_token and (not page_id or not token):
             sys.exit("ยังไม่ได้ตั้ง FB_PAGE_ID หรือ FB_PAGE_TOKEN ในไฟล์ .env (ดู README.md)")
+        add_secret(token, os.environ.get("FB_APP_SECRET", "").strip())
+        tz_name = os.environ.get("POST_TIMEZONE", "Asia/Bangkok").strip()
+        try:
+            tz = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            sys.exit(f"ไม่พบเขตเวลา '{tz_name}': รัน pip install -r requirements.txt "
+                     "(Windows ต้องมีแพ็กเกจ tzdata) หรือตรวจ POST_TIMEZONE ใน .env")
         slots = []
         for part in os.environ.get("POST_SLOTS", "12:00,19:30").split(","):
             part = part.strip()
@@ -87,7 +143,7 @@ class Config:
             page_id=page_id,
             token=token,
             version=os.environ.get("FB_GRAPH_VERSION", "v23.0").strip(),
-            tz=ZoneInfo(os.environ.get("POST_TIMEZONE", "Asia/Bangkok").strip()),
+            tz=tz,
             slots=sorted(slots),
             queue=HERE / os.environ.get("QUEUE_FILE", "queue.csv"),
             state=HERE / os.environ.get("STATE_FILE", "posted.json"),
@@ -104,28 +160,48 @@ def _raise_for(resp: requests.Response) -> dict:
     if resp.status_code >= 400 or (isinstance(body, dict) and "error" in body):
         err = body.get("error", body) if isinstance(body, dict) else body
         msg = err.get("message", err) if isinstance(err, dict) else err
-        raise FbError(f"HTTP {resp.status_code}: {msg}")
+        raise FbError(redact(f"HTTP {resp.status_code}: {msg}"))
     return body
 
 
-def _request(method: str, url: str, retries: int = 3, **kw) -> dict:
+def _never_sent(exc: requests.RequestException) -> bool:
+    """True when no connection was made, so Facebook cannot have seen the request."""
+    if isinstance(exc, requests.ConnectTimeout):
+        return True
+    reason = getattr(exc.args[0], "reason", None) if exc.args else None
+    return isinstance(reason, NewConnectionError)
+
+
+def _request(method: str, url: str, retries: int = 3, publishes: bool = False, **kw) -> dict:
+    """Send a request, retrying connection failures and 5xx answers.
+
+    With publishes=True the request makes a post appear, so it is only retried
+    when it certainly never reached Facebook. Any other lost or 5xx answer
+    raises UnknownResultError instead of risking a second post.
+    """
     kw.setdefault("timeout", 120)
     for attempt in range(1, retries + 1):
         try:
             resp = requests.request(method, url, **kw)
-            if resp.status_code >= 500 and attempt < retries:
-                raise requests.ConnectionError(f"server error {resp.status_code}")
-            return _raise_for(resp)
-        except (requests.ConnectionError, requests.Timeout) as exc:
+        except requests.RequestException as exc:
+            if publishes and not _never_sent(exc):
+                raise UnknownResultError(f"ไม่ได้รับคำตอบจาก Facebook: {redact(exc)}") from None
             if attempt == retries:
-                raise FbError(f"เชื่อมต่อ Facebook ไม่ได้: {exc}") from exc
-            # File bodies cannot be re-sent after a partial read: rewind them.
-            for f in (kw.get("files") or {}).values():
-                if isinstance(f, tuple) and hasattr(f[1], "seek"):
-                    f[1].seek(0)
-            if hasattr(kw.get("data"), "seek"):
-                kw["data"].seek(0)
-            time.sleep(2 ** attempt)
+                raise FbError(f"เชื่อมต่อ Facebook ไม่ได้: {redact(exc)}") from None
+        else:
+            if resp.status_code < 500:
+                return _raise_for(resp)
+            if publishes:
+                raise UnknownResultError(f"Facebook ตอบว่าเซิร์ฟเวอร์ขัดข้อง (HTTP {resp.status_code})")
+            if attempt == retries:
+                return _raise_for(resp)
+        # File bodies cannot be re-sent after a partial read: rewind them.
+        for f in (kw.get("files") or {}).values():
+            if isinstance(f, tuple) and hasattr(f[1], "seek"):
+                f[1].seek(0)
+        if hasattr(kw.get("data"), "seek"):
+            kw["data"].seek(0)
+        time.sleep(2 ** attempt)
     raise AssertionError("unreachable")
 
 
@@ -133,6 +209,13 @@ def graph(cfg: Config, method: str, path: str, **kw) -> dict:
     params = kw.pop("params", {}) or {}
     params.setdefault("access_token", cfg.token)
     return _request(method, f"{GRAPH}/{cfg.version}/{path}", params=params, **kw)
+
+
+def _post_id(body: dict, *keys: str) -> str:
+    for key in keys:
+        if isinstance(body, dict) and body.get(key):
+            return body[key]
+    raise UnknownResultError(redact(f"Facebook ตอบกลับในรูปแบบที่ไม่รู้จัก: {body}"))
 
 
 def schedule_fields(when: datetime | None, published_key: bool) -> dict:
@@ -144,7 +227,13 @@ def schedule_fields(when: datetime | None, published_key: bool) -> dict:
     return fields
 
 
-def post_reel(cfg: Config, path: Path, caption: str, when: datetime | None) -> str:
+# before_publish runs just before the one request that makes the post appear.
+BeforePublish = Callable[[], None]
+
+
+def post_reel(cfg: Config, path: Path, caption: str, when: datetime | None,
+              before_publish: BeforePublish) -> str:
+    # Starting and uploading publish nothing, so both are safe to retry.
     start = graph(cfg, "POST", f"{cfg.page_id}/video_reels", data={"upload_phase": "start"})
     video_id = start["video_id"]
     size = path.stat().st_size
@@ -162,26 +251,33 @@ def post_reel(cfg: Config, path: Path, caption: str, when: datetime | None) -> s
     else:
         finish["video_state"] = "SCHEDULED"
         finish.update(schedule_fields(when, published_key=False))
-    graph(cfg, "POST", f"{cfg.page_id}/video_reels", data=finish)
+    before_publish()
+    body = graph(cfg, "POST", f"{cfg.page_id}/video_reels", data=finish, publishes=True)
+    _post_id(body, "success")
     return video_id
 
 
-def post_photo(cfg: Config, path: Path, caption: str, when: datetime | None) -> str:
+def post_photo(cfg: Config, path: Path, caption: str, when: datetime | None,
+               before_publish: BeforePublish) -> str:
     mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
     with path.open("rb") as fh:
+        before_publish()
         body = graph(
             cfg, "POST", f"{cfg.page_id}/photos",
             data={"caption": caption, **schedule_fields(when, published_key=True)},
             files={"source": (path.name, fh, mime)},
+            publishes=True,
         )
-    return body.get("post_id") or body["id"]
+    return _post_id(body, "post_id", "id")
 
 
-def post_text(cfg: Config, link: str, caption: str, when: datetime | None) -> str:
+def post_text(cfg: Config, link: str, caption: str, when: datetime | None,
+              before_publish: BeforePublish) -> str:
     data = {"message": caption, **schedule_fields(when, published_key=True)}
     if link:
         data["link"] = link
-    return graph(cfg, "POST", f"{cfg.page_id}/feed", data=data)["id"]
+    before_publish()
+    return _post_id(graph(cfg, "POST", f"{cfg.page_id}/feed", data=data, publishes=True), "id")
 
 
 # --------------------------------------------------------------------------- queue
@@ -201,13 +297,20 @@ class Item:
 def read_caption(value: str) -> str:
     value = value.strip()
     if value.startswith("@"):
-        return (HERE / value[1:]).read_text(encoding="utf-8").strip()
+        return (HERE / value[1:]).read_text(encoding="utf-8-sig").strip()
     return value.replace("\\n", "\n")
 
 
 def load_queue(cfg: Config) -> list[Item]:
     if not cfg.queue.exists():
         sys.exit(f"ไม่พบไฟล์คิว {cfg.queue.name} (คัดลอกจาก queue.example.csv)")
+    try:
+        return _read_rows(cfg)
+    except UnicodeDecodeError:
+        sys.exit(f"{cfg.queue.name} ไม่ใช่ UTF-8: ใน Excel ให้ Save As เป็น 'CSV UTF-8 (Comma delimited)'")
+
+
+def _read_rows(cfg: Config) -> list[Item]:
     items = []
     with cfg.queue.open(encoding="utf-8-sig", newline="") as fh:
         for n, row in enumerate(csv.DictReader(fh), start=2):
@@ -220,7 +323,7 @@ def load_queue(cfg: Config) -> list[Item]:
             item = Item(n, kind, file, "", (row.get("publish_at") or "").strip(), key)
             try:
                 item.caption = read_caption(raw_caption)
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 item.problem = f"อ่านไฟล์แคปชันไม่ได้: {exc}"
             items.append(item)
     return items
@@ -232,7 +335,7 @@ def video_info(path: Path) -> tuple[float, int, int] | None:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
          "stream=width,height:format=duration", "-of", "json", str(path)],
-        capture_output=True, text=True,
+        capture_output=True, encoding="utf-8", errors="replace",
     )
     try:
         data = json.loads(out.stdout)
@@ -320,7 +423,10 @@ def resolve_times(cfg: Config, items: list[Item], state: dict, now: datetime) ->
 
 def load_state(cfg: Config) -> dict:
     if cfg.state.exists():
-        return json.loads(cfg.state.read_text(encoding="utf-8"))
+        try:
+            return json.loads(cfg.state.read_text(encoding="utf-8"))
+        except ValueError:
+            sys.exit(f"อ่าน {cfg.state.name} ไม่ได้ (ไฟล์เสีย) หยุดไว้ก่อนเพื่อกันโพสต์ซ้ำ")
     return {}
 
 
@@ -345,6 +451,9 @@ def plan(cfg: Config) -> tuple[list[Item], dict, datetime]:
 
 def describe(item: Item, state: dict, now: datetime, tz: ZoneInfo) -> str:
     label = f"แถว {item.row:<3} {item.kind:<5} {(item.file or item.caption[:30])!s:<34}"
+    if state.get(item.key, {}).get("status") == UNKNOWN:
+        return (f"  ? {label} ไม่แน่ใจว่าขึ้นแล้วหรือยัง: ดูใน Business Suite แล้วรัน "
+                f"resolve --row {item.row} --posted หรือ --not-posted")
     if item.key in state:
         return f"  ✓ {label} โพสต์/ตั้งเวลาแล้ว ({state[item.key]['publish_at'] or 'ทันที'})"
     if item.problem:
@@ -367,43 +476,77 @@ def cmd_check(cfg: Config, _args) -> None:
 
 def cmd_run(cfg: Config, args) -> None:
     items, state, now = plan(cfg)
-    done = failed = 0
+    done = failed = unknown = 0
     for item in items:
         line = describe(item, state, now, cfg.tz)
         if item.key in state or item.problem or (item.when and item.when > now + MAX_AHEAD):
+            unknown += state.get(item.key, {}).get("status") == UNKNOWN
             print(line)
             continue
         if args.dry_run:
             print(line + "  [dry-run]")
             continue
+        record = {
+            "type": item.kind,
+            "file": item.file,
+            "post_id": "",
+            "publish_at": item.when.isoformat() if item.when else "",
+        }
+
+        def before_publish() -> None:
+            # Saved first, so even a crash or Ctrl+C here cannot lead to a repost.
+            state[item.key] = {**record, "status": UNKNOWN}
+            save_state(cfg, state)
+
         try:
             if item.kind == "reel":
-                post_id = post_reel(cfg, HERE / item.file, item.caption, item.when)
+                post_id = post_reel(cfg, HERE / item.file, item.caption, item.when, before_publish)
             elif item.kind == "photo":
-                post_id = post_photo(cfg, HERE / item.file, item.caption, item.when)
+                post_id = post_photo(cfg, HERE / item.file, item.caption, item.when, before_publish)
             else:
-                post_id = post_text(cfg, item.file, item.caption, item.when)
+                post_id = post_text(cfg, item.file, item.caption, item.when, before_publish)
+        except UnknownResultError as exc:
+            unknown += 1
+            print(f"  ? แถว {item.row}: {exc}")
+            print(describe(item, state, now, cfg.tz))
+            continue
         except FbError as exc:
             failed += 1
+            if state.pop(item.key, None):
+                save_state(cfg, state)
             print(f"  ✗ แถว {item.row}: {exc}")
             continue
         state[item.key] = {
-            "type": item.kind,
-            "file": item.file,
+            **record,
             "post_id": post_id,
-            "publish_at": item.when.isoformat() if item.when else "",
             "done_at": datetime.now(cfg.tz).isoformat(timespec="seconds"),
         }
         save_state(cfg, state)
         done += 1
         print(line.replace("→", "✓", 1) + f"  (id {post_id})")
     if not args.dry_run:
-        print(f"\nสำเร็จ {done} รายการ, ล้มเหลว {failed} รายการ")
-    if failed:
-        sys.exit(1)
+        print(f"\nสำเร็จ {done} รายการ, ล้มเหลว {failed} รายการ, ต้องตรวจเอง {unknown} รายการ")
+        if failed or unknown:
+            sys.exit(1)
+
+
+def cmd_resolve(cfg: Config, args) -> None:
+    state = load_state(cfg)
+    item = next((i for i in load_queue(cfg) if i.row == args.row), None)
+    if item is None or state.get(item.key, {}).get("status") != UNKNOWN:
+        sys.exit(f"แถว {args.row} ไม่ได้อยู่ในสถานะรอตรวจ")
+    if args.posted:
+        del state[item.key]["status"]
+        state[item.key]["done_at"] = datetime.now(cfg.tz).isoformat(timespec="seconds")
+        print(f"แถว {args.row}: บันทึกว่าโพสต์แล้ว จะไม่โพสต์ซ้ำ")
+    else:
+        del state[item.key]
+        print(f"แถว {args.row}: กลับเข้าคิวแล้ว จะโพสต์ในการ run ครั้งถัดไป")
+    save_state(cfg, state)
 
 
 def cmd_token(cfg: Config, args) -> None:
+    add_secret(args.user_token)
     app_id = os.environ.get("FB_APP_ID", "").strip()
     secret = os.environ.get("FB_APP_SECRET", "").strip()
     if not app_id or not secret:
@@ -414,6 +557,7 @@ def cmd_token(cfg: Config, args) -> None:
         "client_secret": secret,
         "fb_exchange_token": args.user_token,
     })["access_token"]
+    add_secret(long_user)
     pages = _request("GET", f"{GRAPH}/{cfg.version}/me/accounts", params={
         "fields": "id,name,access_token", "access_token": long_user,
     }).get("data", [])
@@ -430,7 +574,7 @@ def cmd_token(cfg: Config, args) -> None:
     if args.save:
         env = HERE / ".env"
         values = {"FB_PAGE_ID": chosen["id"], "FB_PAGE_TOKEN": chosen["access_token"]}
-        lines = env.read_text(encoding="utf-8").splitlines() if env.exists() else []
+        lines = env.read_text(encoding="utf-8-sig").splitlines() if env.exists() else []
         out = []
         for line in lines:
             key = line.split("=", 1)[0].strip()
@@ -443,6 +587,7 @@ def cmd_token(cfg: Config, args) -> None:
 
 
 def main() -> None:
+    setup_output()
     load_env(HERE / ".env")
     parser = argparse.ArgumentParser(description="Viscerift Facebook Auto Poster")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -452,11 +597,18 @@ def main() -> None:
     sub.add_parser("check", help="ทดสอบโทเค็นและดูแผนการโพสต์")
     r = sub.add_parser("run", help="อัปโหลดและตั้งเวลาโพสต์ทั้งหมดในคิว")
     r.add_argument("--dry-run", action="store_true", help="แสดงแผนโดยไม่อัปโหลดจริง")
+    v = sub.add_parser("resolve", help="บันทึกผลของโพสต์ที่ไม่แน่ใจว่าขึ้นแล้วหรือยัง")
+    v.add_argument("--row", type=int, required=True, help="เลขแถวใน queue.csv ตามที่ check แสดง")
+    answer = v.add_mutually_exclusive_group(required=True)
+    answer.add_argument("--posted", action="store_true", help="เห็นโพสต์บนเพจหรือใน Planner แล้ว")
+    answer.add_argument("--not-posted", action="store_true", help="ไม่มีโพสต์นี้ ให้โพสต์ใหม่")
     args = parser.parse_args()
 
-    cfg = Config.from_env(need_token=args.cmd != "token")
+    needs_token = args.cmd == "check" or (args.cmd == "run" and not args.dry_run)
+    cfg = Config.from_env(need_token=needs_token)
     try:
-        {"token": cmd_token, "check": cmd_check, "run": cmd_run}[args.cmd](cfg, args)
+        commands = {"token": cmd_token, "check": cmd_check, "run": cmd_run, "resolve": cmd_resolve}
+        commands[args.cmd](cfg, args)
     except FbError as exc:
         sys.exit(f"ผิดพลาด: {exc}")
 
