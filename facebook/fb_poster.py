@@ -7,6 +7,7 @@ through the Meta Graph API. Posts are scheduled on Facebook's side
 
 Commands:
   python fb_poster.py token --user-token <short-lived user token> [--save]
+  python fb_poster.py add [--folder DIR] [--dry-run]   # queue new finished files
   python fb_poster.py check          # test the token and preview the queue
   python fb_poster.py run [--dry-run]
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -41,6 +43,7 @@ MAX_AHEAD = timedelta(days=29)
 
 REEL_EXT = {".mp4", ".mov"}
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+QUEUE_COLUMNS = ["type", "file", "caption", "publish_at"]
 
 
 class FbError(RuntimeError):
@@ -201,7 +204,7 @@ class Item:
 def read_caption(value: str) -> str:
     value = value.strip()
     if value.startswith("@"):
-        return (HERE / value[1:]).read_text(encoding="utf-8").strip()
+        return (HERE / value[1:]).read_text(encoding="utf-8-sig").strip()
     return value.replace("\\n", "\n")
 
 
@@ -330,7 +333,131 @@ def save_state(cfg: Config, state: dict) -> None:
     tmp.replace(cfg.state)
 
 
+# --------------------------------------------------------------------------- add
+
+def file_id(path: Path) -> str:
+    """One spelling per file, so relative, absolute and (on Windows) case variants match."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+def queue_path(path: Path) -> str:
+    """Relative to this folder when inside it, absolute otherwise. HERE / value finds both."""
+    try:
+        return path.resolve().relative_to(HERE).as_posix()
+    except ValueError:
+        return path.resolve().as_posix()
+
+
+def read_queue_layout(cfg: Config) -> tuple[list[str], set[str]]:
+    """Column order of the queue and every file it names, disabled (#) rows included."""
+    if not cfg.queue.exists() or not cfg.queue.stat().st_size:
+        return [], set()
+    try:
+        with cfg.queue.open(encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            columns = list(reader.fieldnames or [])
+            files = {(row.get("file") or "").strip() for row in reader}
+    except UnicodeDecodeError:
+        sys.exit(f"{cfg.queue.name} ไม่ใช่ UTF-8: เปิดใน Excel แล้ว Save As เป็น CSV UTF-8 ก่อน")
+    if not set(QUEUE_COLUMNS) <= set(columns):
+        sys.exit(f"หัวตารางของ {cfg.queue.name} ต้องมี {','.join(QUEUE_COLUMNS)} (คั่นด้วยจุลภาค)")
+    return columns, {file_id(HERE / f) for f in files if f}
+
+
+def append_rows(cfg: Config, columns: list[str], rows: list[dict]) -> None:
+    """Append only: the bytes already in the queue are never rewritten."""
+    old = cfg.queue.read_bytes() if cfg.queue.exists() else b""
+    eol = "\r\n" if b"\r\n" in old else "\n"
+    out = io.StringIO()
+    writer = csv.DictWriter(out, columns or QUEUE_COLUMNS, restval="", lineterminator=eol)
+    if not old:
+        writer.writeheader()
+    elif not old.endswith(b"\n"):
+        out.write(eol)
+    writer.writerows(rows)
+    try:
+        with cfg.queue.open("ab") as fh:
+            # Excel only recognises Thai text in a CSV that starts with a BOM.
+            fh.write(out.getvalue().encode("utf-8" if old else "utf-8-sig"))
+    except PermissionError:
+        sys.exit(f"เขียน {cfg.queue.name} ไม่ได้: ปิดไฟล์ใน Excel แล้วรันใหม่")
+
+
+def find_caption(path: Path, folder_files: list[Path]) -> Path | None:
+    for f in folder_files:
+        if f.suffix.lower() == ".txt" and f.stem.casefold() == path.stem.casefold():
+            return f
+    shared = HERE / "captions" / f"{path.stem}.txt"
+    if path.parent == HERE / "media" and shared.is_file():
+        return shared
+    return None
+
+
+def media_rank(path: Path) -> tuple[bool, str]:
+    """Videos before images, then by extension."""
+    ext = path.suffix.lower()
+    return ext not in REEL_EXT, ext
+
+
+def new_item(path: Path, folder_files: list[Path]) -> Item:
+    """Build and check the queue item for one file; item.problem says why it cannot be queued."""
+    kind = "reel" if path.suffix.lower() in REEL_EXT else "photo"
+    item = Item(0, kind, queue_path(path), "", "", "")
+    twins = [f for f in folder_files
+             if f.suffix.lower() in REEL_EXT | PHOTO_EXT
+             and f.stem.casefold() == path.stem.casefold() and media_rank(f) < media_rank(path)]
+    if twins:
+        item.problem = f"ชื่อซ้ำกับ {min(twins, key=media_rank).name} (ถ้าจะโพสต์แยก ให้เปลี่ยนชื่อ)"
+        return item
+    caption = find_caption(path, folder_files)
+    if caption is None:
+        item.problem = f"ไม่มีแคปชัน: สร้างไฟล์ {path.stem}.txt ไว้ข้างกัน"
+        return item
+    item.caption = f"@{queue_path(caption)}"
+    try:
+        if not read_caption(item.caption):
+            item.problem = f"ไฟล์แคปชัน {caption.name} ว่างเปล่า"
+    except UnicodeDecodeError:
+        item.problem = f"ไฟล์แคปชัน {caption.name} ไม่ใช่ UTF-8 (Save As เป็น UTF-8)"
+    except OSError as exc:
+        item.problem = f"อ่านไฟล์แคปชันไม่ได้: {exc}"
+    validate(item)
+    if not item.problem and (not path.stat().st_size or (
+            kind == "reel" and shutil.which("ffprobe") and video_info(path) is None)):
+        item.problem = "เปิดไฟล์ไม่ได้: อาจยังเรนเดอร์ไม่เสร็จหรือไฟล์เสีย"
+    return item
+
+
 # --------------------------------------------------------------------------- commands
+
+def cmd_add(cfg: Config, args) -> None:
+    folder = Path(args.folder).expanduser().resolve() if args.folder else HERE / "media"
+    if not folder.is_dir():
+        sys.exit(f"ไม่พบโฟลเดอร์ {folder}")
+    columns, known = read_queue_layout(cfg)
+    known |= {file_id(HERE / v["file"]) for v in load_state(cfg).values() if v.get("file")}
+    files = sorted(f for f in folder.iterdir() if f.is_file() and not f.name.startswith("."))
+    media = [f for f in files if f.suffix.lower() in REEL_EXT | PHOTO_EXT]
+    if any(f.suffix.lower() in REEL_EXT for f in media) and not shutil.which("ffprobe"):
+        print("คำเตือน: ไม่พบ ffprobe (ffmpeg) จึงตรวจความยาวและขนาดคลิปไม่ได้")
+
+    rows, skipped, old = [], 0, 0
+    for path in media:
+        if file_id(path) in known:
+            old += 1
+            continue
+        item = new_item(path, files)
+        if item.problem:
+            skipped += 1
+            print(f"  ✗ {path.name}: {item.problem}")
+            continue
+        rows.append({"type": item.kind, "file": item.file, "caption": item.caption})
+        print(f"  + {item.kind:<5} {item.file}" + ("  [dry-run]" if args.dry_run else ""))
+    if rows and not args.dry_run:
+        append_rows(cfg, columns, rows)
+    verb = "จะเพิ่ม" if args.dry_run else "เพิ่ม"
+    print(f"\n{verb} {len(rows)} ไฟล์, ข้าม {skipped} ไฟล์, อยู่ในคิวหรือโพสต์แล้ว {old} ไฟล์")
+
 
 def plan(cfg: Config) -> tuple[list[Item], dict, datetime]:
     state = load_state(cfg)
@@ -449,14 +576,17 @@ def main() -> None:
     t = sub.add_parser("token", help="แลกโทเค็นผู้ใช้เป็น Page token ที่ไม่หมดอายุ")
     t.add_argument("--user-token", required=True)
     t.add_argument("--save", action="store_true", help="เขียน FB_PAGE_ID/FB_PAGE_TOKEN ลง .env")
+    a = sub.add_parser("add", help="เพิ่มคลิปและรูปที่เสร็จแล้วจากโฟลเดอร์ลงคิว")
+    a.add_argument("--folder", help="โฟลเดอร์ที่จะสแกน (ค่าเริ่มต้น: media)")
+    a.add_argument("--dry-run", action="store_true", help="แสดงผลโดยไม่แก้ไฟล์คิว")
     sub.add_parser("check", help="ทดสอบโทเค็นและดูแผนการโพสต์")
     r = sub.add_parser("run", help="อัปโหลดและตั้งเวลาโพสต์ทั้งหมดในคิว")
     r.add_argument("--dry-run", action="store_true", help="แสดงแผนโดยไม่อัปโหลดจริง")
     args = parser.parse_args()
 
-    cfg = Config.from_env(need_token=args.cmd != "token")
+    cfg = Config.from_env(need_token=args.cmd not in {"token", "add"})
     try:
-        {"token": cmd_token, "check": cmd_check, "run": cmd_run}[args.cmd](cfg, args)
+        {"token": cmd_token, "add": cmd_add, "check": cmd_check, "run": cmd_run}[args.cmd](cfg, args)
     except FbError as exc:
         sys.exit(f"ผิดพลาด: {exc}")
 
